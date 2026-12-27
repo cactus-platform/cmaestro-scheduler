@@ -40,6 +40,7 @@ const (
 const (
 	KindCron     = "cron"
 	KindQueue    = "queue"
+	KindWebhook  = "webhook"
 	KindFunction = "function" // a destination, or someone who runs a function now
 	KindStep     = "step"     // a workflow
 )

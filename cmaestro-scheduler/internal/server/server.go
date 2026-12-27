@@ -117,9 +117,11 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "invalid_run", "a run has an id, a project, an environment, and a function or a queue")
 		return
 	}
-	run.Kind = store.KindFunction
-	if run.Queue != "" {
+	switch {
+	case run.Queue != "":
 		run.Kind = store.KindQueue
+	case run.Kind != store.KindWebhook: // the only other one that the API may say
+		run.Kind = store.KindFunction
 	}
 	// Only the scheduler itself says how a Run goes.
 	run.State, run.FinishedAt, run.ScheduledAt, run.ErrorCode, run.Error = "", nil, nil, "", ""
