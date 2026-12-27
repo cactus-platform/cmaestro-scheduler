@@ -73,6 +73,46 @@ CREATE TABLE attempts (
 	invocation  text NOT NULL DEFAULT '',
 	PRIMARY KEY (run, number)
 );`,
+	`
+-- A workflow is a Run that has a plan, and its calls are Runs of their own. Between two
+-- steps it is running, but no scheduler has a lease on it: due_at says when to look again.
+ALTER TABLE runs
+	ADD COLUMN workflow uuid REFERENCES runs (id) ON DELETE CASCADE, -- that this Run is a step of
+	ADD COLUMN step     text NOT NULL DEFAULT '',
+	ADD COLUMN release  text NOT NULL DEFAULT '',
+	ADD COLUMN plan     jsonb,
+	ADD COLUMN deadline timestamptz;
+DROP INDEX runs_due;
+CREATE INDEX runs_due ON runs (project, due_at) WHERE lease IS NULL AND state IN ('waiting', 'running');
+CREATE INDEX runs_steps ON runs (workflow) WHERE workflow IS NOT NULL;
+
+CREATE TABLE steps (
+	run         uuid NOT NULL REFERENCES runs (id) ON DELETE CASCADE,
+	number      int NOT NULL,
+	name        text NOT NULL,
+	kind        text NOT NULL,
+	state       text NOT NULL,
+	function    text NOT NULL DEFAULT '',
+	event       text NOT NULL DEFAULT '',
+	child       uuid,
+	result      jsonb,
+	error_code  text NOT NULL DEFAULT '',
+	error       text NOT NULL DEFAULT '',
+	until       timestamptz,
+	started_at  timestamptz NOT NULL,
+	finished_at timestamptz,
+	PRIMARY KEY (run, number),
+	UNIQUE (run, name)
+);
+
+-- Events that no step has used yet: they can come before the step that waits for them.
+CREATE TABLE events (
+	id   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+	run  uuid NOT NULL REFERENCES runs (id) ON DELETE CASCADE,
+	name text NOT NULL,
+	data jsonb
+);
+CREATE INDEX events_run ON events (run, id);`,
 }
 
 // Migrate creates the schema, or brings it up to date. Replicas may do it at once.

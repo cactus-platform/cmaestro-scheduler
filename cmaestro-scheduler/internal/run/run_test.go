@@ -14,6 +14,7 @@ import (
 	"github.com/cactus-platform/cmaestro-scheduler/internal/cactus"
 	"github.com/cactus-platform/cmaestro-scheduler/internal/store"
 	"github.com/cactus-platform/cmaestro-scheduler/internal/store/storetest"
+	"github.com/cactus-platform/cmaestro-scheduler/internal/workflow"
 )
 
 // api answers with do, and remembers the calls.
@@ -168,7 +169,7 @@ func TestRetriesAndDestinations(t *testing.T) {
 
 func TestInputsOfOnSuccess(t *testing.T) {
 	for result, want := range map[string]string{`{"a":1}`: `{"a":1}`, `[1]`: `{"result":[1]}`, `"x"`: `{"result":"x"}`, `null`: `{}`, ``: `{}`} {
-		if got := string(onSuccess(json.RawMessage(result))); got != want {
+		if got := string(workflow.Input(json.RawMessage(result))); got != want {
 			t.Errorf("%s: %s", result, got)
 		}
 	}

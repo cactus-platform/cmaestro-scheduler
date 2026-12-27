@@ -35,6 +35,35 @@ type Limits struct {
 	Depth   int           `json:"depth"`
 	Total   int           `json:"total"`
 	Timeout time.Duration `json:"timeout"` // in nanoseconds
+	// These are of one workflow.
+	WorkflowTimeout time.Duration `json:"workflow_timeout"`
+	Steps           int           `json:"steps"`
+}
+
+// Workflow is several calls whose progress is saved. The API checked it at deploy.
+type Workflow struct {
+	// Code says that a function decides about the steps while it runs.
+	Code   bool            `json:"code,omitempty"`
+	Steps  []Step          `json:"steps,omitempty"`
+	Output json.RawMessage `json:"output,omitempty"` // a value with ${expressions}
+}
+
+// Step is one call or wait of a workflow.
+type Step struct {
+	Name    string          `json:"name"`
+	After   []string        `json:"after,omitempty"`
+	If      string          `json:"if,omitempty"` // an expression
+	Call    string          `json:"call,omitempty"`
+	Input   json.RawMessage `json:"input,omitempty"` // a value with ${expressions}; the input of the workflow when empty
+	Retries *int            `json:"retries,omitempty"`
+	WaitFor *WaitFor        `json:"wait_for,omitempty"`
+	OnError string          `json:"on_error,omitempty"` // the step that runs when this one fails
+}
+
+// WaitFor is an event that someone sends to the Run of the workflow.
+type WaitFor struct {
+	Event   string `json:"event"`
+	Timeout string `json:"timeout,omitempty"`
 }
 
 // Trigger is a cron trigger that an environment serves now. Its id changes with
@@ -65,6 +94,8 @@ type Call struct {
 	Root        uuid.UUID       `json:"root"`
 	Depth       int             `json:"depth"`
 	Since       time.Time       `json:"since"`
+	// Release is set for a step: the one that its workflow began with.
+	Release string `json:"release,omitempty"`
 }
 
 // How a call went.
@@ -73,6 +104,8 @@ const (
 	Failed = "failed" // the function failed; it can be tried again
 	Busy   = "busy"   // nothing ran: it is not an attempt
 	Never  = "never"  // it cannot work, whatever the number of attempts
+	// Begins means that nothing ran: it is a workflow, whose steps are up to the scheduler.
+	Begins = "workflow"
 )
 
 // Error is why a call did not succeed.
@@ -91,6 +124,9 @@ type Outcome struct {
 	Invocation string          `json:"invocation,omitempty"`
 	Policy     *Policy         `json:"policy,omitempty"` // of the release that ran
 	Limits     *Limits         `json:"limits,omitempty"`
+	// Workflow and Release are those of a workflow that begins.
+	Workflow *Workflow `json:"workflow,omitempty"`
+	Release  string    `json:"release,omitempty"`
 }
 
 // ErrUnknown means that the call may have run, or not.

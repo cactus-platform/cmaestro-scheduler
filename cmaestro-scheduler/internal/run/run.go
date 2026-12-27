@@ -15,6 +15,7 @@ import (
 
 	"github.com/cactus-platform/cmaestro-scheduler/internal/cactus"
 	"github.com/cactus-platform/cmaestro-scheduler/internal/store"
+	"github.com/cactus-platform/cmaestro-scheduler/internal/workflow"
 )
 
 const (
@@ -42,6 +43,9 @@ type Runner struct {
 	Lease time.Duration
 	// Idle is how long to wait when nothing is due. One second when zero.
 	Idle time.Duration
+
+	// again tells that a workflow may go on, which need not wait for Idle.
+	again chan struct{}
 }
 
 // Run works until ctx ends. Then it lets the calls that run go on for grace, and
@@ -53,6 +57,7 @@ func (r *Runner) Run(ctx context.Context, grace time.Duration) {
 	if r.Idle == 0 {
 		r.Idle = time.Second
 	}
+	r.again = make(chan struct{}, 1)
 	calls, stop := context.WithCancel(context.WithoutCancel(ctx))
 	defer stop()
 	go r.clean(ctx)
@@ -81,6 +86,7 @@ func (r *Runner) Run(ctx context.Context, grace time.Duration) {
 		if n == 0 {
 			select {
 			case <-ctx.Done():
+			case <-r.again:
 			case <-time.After(r.Idle):
 			}
 		}
@@ -131,10 +137,17 @@ func (r *Runner) one(ctx context.Context, run store.Run) {
 	}()
 
 	var c store.Change
-	if run.Unknowns > MaxUnknown {
+	switch {
+	case run.Deadline != nil && !r.now().Before(*run.Deadline):
+		c = r.finish(run, store.Failure, store.Change{ErrorCode: "workflow_timeout", Quiet: true,
+			Error: fmt.Sprintf("the workflow took more than %s (workflow.timeout)", run.Plan.Limits.WorkflowTimeout)}, nil)
+	case run.Unknowns > MaxUnknown:
 		c = r.finish(run, store.Failure, store.Change{ErrorCode: "result_unknown", Error: fmt.Sprintf("the result was lost %d times", run.Unknowns)}, nil)
 		c.Attempt = store.Attempt{Outcome: cactus.Never, ErrorCode: c.ErrorCode, Error: c.Error}
-	} else {
+	case run.Plan != nil && !run.Plan.Workflow.Code:
+		r.save(ctx, run, func(ctx context.Context) error { return r.advance(ctx, run) })
+		return
+	default:
 		out, err := r.API.Execute(call, callOf(run))
 		cause := context.Cause(call)
 		switch {
@@ -143,15 +156,68 @@ func (r *Runner) one(ctx context.Context, run store.Run) {
 			return
 		case err != nil && errors.Is(cause, errCanceled):
 			c = store.Change{State: store.Canceled, Attempt: store.Attempt{Outcome: "canceled"}}
+		case err == nil && out.Outcome == cactus.Begins && out.Workflow != nil && run.Workflow == nil:
+			run = r.begin(run, out)
+			r.save(ctx, run, func(ctx context.Context) error {
+				if err := r.Store.Begin(ctx, run); err != nil {
+					return err
+				}
+				return r.advance(ctx, run)
+			})
+			return
 		default:
 			c = r.decide(run, out, err)
 		}
 	}
+	r.save(ctx, run, func(ctx context.Context) error { return r.Store.Finish(ctx, run, c) })
+}
 
-	// The result must be kept even while this scheduler stops.
+// begin makes a workflow of a Run: from now on it has the plan, the release and the
+// limits of this moment.
+func (r *Runner) begin(run store.Run, out cactus.Outcome) store.Run {
+	run.Plan, run.Release = &store.Plan{Workflow: *out.Workflow}, out.Release
+	if out.Function != "" {
+		run.Function = out.Function // that a queue led to
+	}
+	if out.Policy != nil {
+		run.Policy = *out.Policy
+	}
+	if out.Limits != nil {
+		run.Plan.Limits = *out.Limits
+	}
+	if d := run.Plan.Limits.WorkflowTimeout; d > 0 {
+		end := r.now().Add(d)
+		run.Deadline = &end
+	}
+	return run
+}
+
+// advance goes on with the steps of a workflow.
+func (r *Runner) advance(ctx context.Context, run store.Run) error {
+	return r.Store.Advance(ctx, run, func(steps []store.Step) (store.Progress, error) {
+		p, err := workflow.Next(run, steps, r.now())
+		if err == nil && p.End != nil {
+			end := r.finish(run, p.End.State, *p.End, nil)
+			p.End = &end
+		}
+		return p, err
+	})
+}
+
+// save keeps the result of a Run, even while this scheduler stops.
+func (r *Runner) save(ctx context.Context, run store.Run, do func(ctx context.Context) error) {
+	defer func() {
+		if run.Workflow == nil && run.Plan == nil {
+			return
+		}
+		select {
+		case r.again <- struct{}{}:
+		default:
+		}
+	}()
 	for wait := 100 * time.Millisecond; ; wait *= 2 {
 		save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		err := r.Store.Finish(save, run, c)
+		err := do(save)
 		cancel()
 		if err == nil {
 			return
@@ -167,7 +233,7 @@ func (r *Runner) one(ctx context.Context, run store.Run) {
 func callOf(r store.Run) cactus.Call {
 	return cactus.Call{
 		Run: r.ID, Project: r.Project, Environment: r.Environment, Kind: r.Kind, Function: r.Function, Queue: r.Queue, Trigger: r.Trigger, Creator: r.Creator,
-		Input: r.Input, Attempt: r.Tries, ScheduledAt: r.ScheduledAt, Root: r.Root, Depth: r.Depth, Since: r.Since,
+		Input: r.Input, Attempt: r.Tries, ScheduledAt: r.ScheduledAt, Root: r.Root, Depth: r.Depth, Since: r.Since, Release: r.Release,
 	}
 }
 
@@ -181,6 +247,12 @@ func (r *Runner) decide(run store.Run, out cactus.Outcome, err error) store.Chan
 			return c
 		}
 		return store.Change{State: store.Waiting, Unknown: true, DueAt: now.Add(wait(firstWait, lastWait, run.Unknowns)), Attempt: store.Attempt{Outcome: "unknown", Error: err.Error()}}
+	}
+	if run.Workflow != nil { // the workflow says how often to try, and what follows
+		out.Policy = nil
+		if out.Outcome == cactus.Begins {
+			out.Outcome, out.Error = cactus.Never, &cactus.Error{Code: "workflow_as_step", Message: "a workflow cannot be a step of another one"}
+		}
 	}
 	c := store.Change{Attempt: store.Attempt{Outcome: out.Outcome, Status: out.Status, Invocation: out.Invocation}, Policy: out.Policy, Function: out.Function}
 	if out.Error != nil {
@@ -236,21 +308,25 @@ func (r *Runner) finish(run store.Run, state string, c store.Change, limits *cac
 	if c.Function != "" {
 		function = c.Function
 	}
-	to, input := policy.OnSuccess, onSuccess(c.Result)
+	to, input := policy.OnSuccess, workflow.Input(c.Result)
 	if state == store.Failure {
 		to, input = policy.OnError, onError(run, function, c)
 	}
 	if limits != nil {
 		c.Total = limits.Total
 	}
-	now := r.now()
+	now, since := r.now(), run.Since
+	if run.Plan != nil {
+		limits, c.Total = &run.Plan.Limits, run.Plan.Limits.Total
+		since = now // a workflow may wait for days, which is not going on and on
+	}
 	for i, d := range to {
 		next := store.Run{
 			// The same id whenever this is decided again.
 			ID: uuid.NewSHA1(run.ID, fmt.Appendf(nil, "%s %d", state, i)), Project: run.Project, Environment: run.Environment,
 			Kind: store.KindFunction, Function: d.Function, Queue: d.Queue, Input: input,
 			Creator: fmt.Sprintf("%s/%s/%s", run.Project, run.Environment, function),
-			Parent:  &run.ID, Root: run.Root, Depth: run.Depth + 1, Since: run.Since,
+			Parent:  &run.ID, Root: run.Root, Depth: run.Depth + 1, Since: since,
 		}
 		if d.Queue != "" {
 			next.Kind = store.KindQueue
@@ -260,7 +336,7 @@ func (r *Runner) finish(run store.Run, state string, c store.Change, limits *cac
 			switch {
 			case limits.Depth > 0 && next.Depth > limits.Depth:
 				next.State, next.ErrorCode, next.Error = store.Failure, "runs_max_depth", fmt.Sprintf("more than %d runs led to one another (runs.max_depth)", limits.Depth)
-			case limits.Timeout > 0 && now.Sub(run.Since) > limits.Timeout:
+			case limits.Timeout > 0 && now.Sub(since) > limits.Timeout:
 				next.State, next.ErrorCode, next.Error = store.Failure, "runs_timeout", fmt.Sprintf("the runs that led to this one took more than %s (runs.timeout)", limits.Timeout)
 			}
 			if next.State == store.Failure {
@@ -270,19 +346,6 @@ func (r *Runner) finish(run store.Run, state string, c store.Change, limits *cac
 		c.Next = append(c.Next, next)
 	}
 	return c
-}
-
-// onSuccess makes the input of a function from a result: its fields, or else the
-// value as "result".
-func onSuccess(result json.RawMessage) json.RawMessage {
-	var fields map[string]json.RawMessage
-	if len(result) == 0 || json.Unmarshal(result, &fields) == nil {
-		if fields == nil {
-			return json.RawMessage("{}")
-		}
-		return result
-	}
-	return object(map[string]any{"result": result})
 }
 
 func onError(run store.Run, function string, c store.Change) json.RawMessage {
