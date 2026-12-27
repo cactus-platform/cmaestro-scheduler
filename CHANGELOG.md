@@ -1,3 +1,14 @@
+# [1.1.0](https://github.com/cactus-platform/cmaestro-scheduler/compare/v1.0.0...v1.1.0) (2026-12-27)
+
+
+### Features
+
+* keeps the schedules of projects that the API cannot read, and bounds how long a run may find everything busy ([74f00d0](https://github.com/cactus-platform/cmaestro-scheduler/commit/74f00d08dfee9e9acab0fa5a9cedd6c3fd993f64))
+* rebuilds the scheduler: cron triggers, runs with retries, destinations and limits ([20dc244](https://github.com/cactus-platform/cmaestro-scheduler/commit/20dc2441b81f5dcbc56d19749f76d23e24e2294c))
+* webhook is a kind of Run ([e49e911](https://github.com/cactus-platform/cmaestro-scheduler/commit/e49e9113bd88eac597b22f5689f6118a448d000b))
+* workflows as functions, which run again with the results of their steps ([f19886e](https://github.com/cactus-platform/cmaestro-scheduler/commit/f19886e199328a17d6592c7b2d213f3fcc911f35))
+* workflows: steps, waits and events, with progress that survives any crash ([550c5fe](https://github.com/cactus-platform/cmaestro-scheduler/commit/550c5fe944bae1b1a588c39a2b90fd18ca1a3c76))
+
 # 1.0.0 (2026-09-04)
 
 
