@@ -15,16 +15,19 @@ import (
 // Next computes when a schedule fires after a time. The zero time means never.
 type Next func(schedule, timezone string, after time.Time) (time.Time, error)
 
+// Reader returns every trigger, and the projects that it knows nothing about.
+type Reader func(context.Context) (list []cactus.Trigger, skipped []uuid.UUID, err error)
+
 // Sync replaces the schedules by those that read returns. One replica at a time does
 // it, reading included, so that an older list never undoes a newer one. New ones
 // fire from now on; the others go on as they were. Without the list nothing changes.
-func (s *Store) Sync(ctx context.Context, read func(context.Context) ([]cactus.Trigger, error), next Next) (warnings []error, err error) {
+func (s *Store) Sync(ctx context.Context, read Reader, next Next) (warnings []error, err error) {
 	err = pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		var mine bool
 		if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock($1)", lockSync).Scan(&mine); err != nil || !mine {
 			return err
 		}
-		list, err := read(ctx)
+		list, skipped, err := read(ctx)
 		if err != nil {
 			return err
 		}
@@ -47,7 +50,8 @@ func (s *Store) Sync(ctx context.Context, read func(context.Context) ([]cactus.T
 			}
 			ids = append(ids, t.ID)
 		}
-		_, err = tx.Exec(ctx, "DELETE FROM schedules WHERE NOT (id = ANY ($1))", ids)
+		keep := append([]uuid.UUID{}, skipped...)
+		_, err = tx.Exec(ctx, "DELETE FROM schedules WHERE NOT (id = ANY ($1)) AND NOT (project = ANY ($2))", ids, keep)
 		return err
 	})
 	return warnings, err

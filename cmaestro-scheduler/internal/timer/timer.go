@@ -10,6 +10,7 @@ import (
 	"time"
 	_ "time/tzdata" // the image has no time zones of its own
 
+	"github.com/google/uuid"
 	"github.com/robfig/cron/v3"
 
 	"github.com/cactus-platform/cmaestro-scheduler/internal/cactus"
@@ -57,7 +58,7 @@ func again(t time.Time) bool {
 type Timer struct {
 	Store *store.Store
 	API   interface {
-		Triggers(ctx context.Context) ([]cactus.Trigger, error)
+		Triggers(ctx context.Context) ([]cactus.Trigger, []uuid.UUID, error)
 	}
 	Poll time.Duration
 }

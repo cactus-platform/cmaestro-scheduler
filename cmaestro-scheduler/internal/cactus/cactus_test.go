@@ -45,11 +45,11 @@ func TestTriggers(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := &Client{URL: srv.URL, Token: "secret"}
-	if list, err := c.Triggers(context.Background()); err != nil || len(list) != 0 {
+	if list, _, err := c.Triggers(context.Background()); err != nil || len(list) != 0 {
 		t.Fatal(list, err)
 	}
 	for _, body = range []string{`{}`, `{"triggers":null}`, `<html>`} {
-		if _, err := c.Triggers(context.Background()); err == nil {
+		if _, _, err := c.Triggers(context.Background()); err == nil {
 			t.Errorf("%s would remove every schedule", body)
 		}
 	}

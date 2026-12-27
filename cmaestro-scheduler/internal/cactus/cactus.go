@@ -38,7 +38,7 @@ type Limits struct {
 }
 
 // Trigger is a cron trigger that an environment serves now. Its id changes with
-// anything that it says.
+// anything that it says, except the policy.
 type Trigger struct {
 	ID          string    `json:"id"`
 	Project     uuid.UUID `json:"project"`
@@ -143,18 +143,20 @@ type StatusError struct {
 
 func (e *StatusError) Error() string { return fmt.Sprintf("cactus: status %d: %s", e.Status, e.Text) }
 
-// Triggers returns every cron trigger that has to fire.
-func (c *Client) Triggers(ctx context.Context) ([]Trigger, error) {
+// Triggers returns every cron trigger that has to fire. Skipped are the projects that
+// the API could not read: it says nothing about them.
+func (c *Client) Triggers(ctx context.Context) (list []Trigger, skipped []uuid.UUID, err error) {
 	var out struct {
-		Triggers *[]Trigger `json:"triggers"`
+		Triggers *[]Trigger  `json:"triggers"`
+		Skipped  []uuid.UUID `json:"skipped"`
 	}
 	if err := c.send(ctx, http.MethodGet, "/triggers", nil, &out); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if out.Triggers == nil { // else an odd answer would remove every schedule
-		return nil, errors.New("cactus: the answer has no triggers")
+		return nil, nil, errors.New("cactus: the answer has no triggers")
 	}
-	return *out.Triggers, nil
+	return *out.Triggers, out.Skipped, nil
 }
 
 // Execute has the API run a function and waits for it. ErrUnknown means that the API

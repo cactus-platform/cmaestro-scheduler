@@ -64,9 +64,10 @@ func TestTicks(t *testing.T) {
 	b := &store.Store{Pool: a.Pool, Now: c.now}
 	ctx, project := context.Background(), uuid.New()
 	list := []cactus.Trigger{{ID: "t1", Project: project, Environment: "prod", Function: "clean", Schedule: "* * * * *"}}
+	var skipped []uuid.UUID
 	sync1 := func(err error) {
 		t.Helper()
-		if _, got := a.Sync(ctx, func(context.Context) ([]cactus.Trigger, error) { return list, err }, Next); !errors.Is(got, err) {
+		if _, got := a.Sync(ctx, func(context.Context) ([]cactus.Trigger, []uuid.UUID, error) { return list, skipped, err }, Next); !errors.Is(got, err) {
 			t.Fatal(got)
 		}
 	}
@@ -141,17 +142,25 @@ func TestTicks(t *testing.T) {
 	expect("once after a downtime, for the last tick", "05:10", "00:03", "00:01")
 	finish()
 
+	list, skipped = nil, []uuid.UUID{project}
+	sync1(nil)
+	c.set("2026-06-01T05:11:00Z")
+	both()
+	expect("the API could not read the project", "05:11", "05:10", "00:03", "00:01")
+	finish()
+	skipped = nil
+
 	list = nil // a rollback to a release without it
-	c.set("2026-06-01T05:10:50Z")
+	c.set("2026-06-01T05:11:50Z")
 	sync1(nil)
 	c.set("2026-06-01T06:00:00Z")
 	both()
-	expect("the trigger is gone", "05:10", "00:03", "00:01")
+	expect("the trigger is gone", "05:11", "05:10", "00:03", "00:01")
 	list = []cactus.Trigger{{ID: "t1", Project: project, Environment: "prod", Function: "clean", Schedule: "* * * * *"}, {ID: "bad", Schedule: "nonsense"}}
 	sync1(nil)
 	both()
-	expect("what happened before it was back is not its business", "05:10", "00:03", "00:01")
+	expect("what happened before it was back is not its business", "05:11", "05:10", "00:03", "00:01")
 	c.set("2026-06-01T06:01:00Z")
 	both()
-	expect("and it goes on", "06:01", "05:10", "00:03", "00:01")
+	expect("and it goes on", "06:01", "05:11", "05:10", "00:03", "00:01")
 }

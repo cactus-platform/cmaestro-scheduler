@@ -25,6 +25,8 @@ const (
 	lastRetry  = time.Hour
 	firstWait  = time.Second
 	lastWait   = time.Minute
+	// maxWaits is how often a Run may find everything busy in a row: about a day.
+	maxWaits = 24 * 60
 )
 
 // Runner claims Runs that are due and has the API execute them.
@@ -194,6 +196,9 @@ func (r *Runner) decide(run store.Run, out cactus.Outcome, err error) store.Chan
 		c.Used, c.Result = true, out.Result
 		return r.finish(run, store.Succeeded, c, out.Limits)
 	case cactus.Busy:
+		if run.Waits >= maxWaits {
+			break // the last reason says why
+		}
 		c.Waited, c.State, c.DueAt = true, store.Waiting, now.Add(wait(firstWait, lastWait, run.Waits))
 		return c
 	case cactus.Failed:

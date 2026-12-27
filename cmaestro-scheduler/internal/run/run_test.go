@@ -183,6 +183,17 @@ func TestSomeErrorsAreFinal(t *testing.T) {
 	}
 }
 
+func TestBusyIsNotForever(t *testing.T) {
+	r := &Runner{}
+	busy := cactus.Outcome{Outcome: cactus.Busy, Error: &cactus.Error{Code: "too_many_requests"}}
+	if c := r.decide(store.Run{Waits: maxWaits - 1}, busy, nil); c.State != store.Waiting || !c.Waited {
+		t.Fatalf("%+v", c)
+	}
+	if c := r.decide(store.Run{Waits: maxWaits}, busy, nil); c.State != store.Failure || c.Waited || c.ErrorCode != "too_many_requests" {
+		t.Fatalf("%+v", c)
+	}
+}
+
 func TestLimits(t *testing.T) {
 	w := newWorld(t)
 	again := cactus.Outcome{Outcome: cactus.Done, Policy: &cactus.Policy{OnSuccess: []cactus.Destination{{Function: "f"}}, OnError: []cactus.Destination{{Function: "f"}}}, Limits: &cactus.Limits{Depth: 3}}
