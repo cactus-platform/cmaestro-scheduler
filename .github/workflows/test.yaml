@@ -1,0 +1,29 @@
+name: CMAESTRO SCHEDULER | Test
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: { POSTGRES_USER: test, POSTGRES_PASSWORD: test, POSTGRES_DB: test }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cmaestro-scheduler/go.mod
+          cache: true
+      - run: go vet ./... && go test -p 1 -race ./...
+        working-directory: cmaestro-scheduler
+        env: { CACTUS_TEST_POSTGRES: 5432 }
