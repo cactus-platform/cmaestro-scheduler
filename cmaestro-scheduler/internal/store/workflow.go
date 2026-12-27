@@ -69,16 +69,54 @@ type Progress struct {
 	End   *Change
 }
 
+// History returns the steps of a workflow that is code, for its next run. Waits that are
+// over are among them as such.
+func (s *Store) History(ctx context.Context, r Run) ([]Step, error) {
+	var out []Step
+	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		if err := lock(ctx, tx, &r); err != nil {
+			return err
+		}
+		l, err := s.load(ctx, tx, r.ID)
+		if err != nil {
+			return err
+		}
+		l.settle(s.now())
+		out = l.steps
+		return l.save(ctx, tx, s)
+	})
+	return out, err
+}
+
+// lock takes the row of a Run, if its lease is still good.
+func lock(ctx context.Context, tx pgx.Tx, r *Run) error {
+	err := tx.QueryRow(ctx, "SELECT canceling FROM runs WHERE id = $1 AND lease = $2 AND state = 'running' FOR UPDATE", r.ID, r.Lease).Scan(&r.Canceling)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = ErrLost
+	}
+	return err
+}
+
+// Finished counts the steps that are over.
+func Finished(steps []Step) (n int) {
+	for _, x := range steps {
+		if x.FinishedAt != nil {
+			n++
+		}
+	}
+	return n
+}
+
 // Advance goes on with a workflow. next gets the steps so far, and is asked again as long
 // as something can follow right away, such as when an event had come before its wait.
 // Everything that it says is saved at once, or nothing. Then the workflow waits, without
 // a lease, until a step ends.
-func (s *Store) Advance(ctx context.Context, r Run, next func(steps []Step) (Progress, error)) error {
+//
+// seen is how many finished steps the decision of a workflow that is code was about: when
+// there are more by now, it runs again at once.
+func (s *Store) Advance(ctx context.Context, r Run, seen int, next func(steps []Step) (Progress, error)) error {
 	return pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, "SELECT canceling FROM runs WHERE id = $1 AND lease = $2 AND state = 'running' FOR UPDATE", r.ID, r.Lease).Scan(&r.Canceling); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrLost
-			}
+		if err := lock(ctx, tx, &r); err != nil {
 			return err
 		}
 		if r.Canceling {
@@ -114,7 +152,11 @@ func (s *Store) Advance(ctx context.Context, r Run, next func(steps []Step) (Pro
 		if err := l.save(ctx, tx, s); err != nil {
 			return err
 		}
-		return suspend(ctx, tx, r, l.due(r))
+		due := l.due(r)
+		if r.Plan.Workflow.Code && Finished(l.steps) > seen {
+			due = s.now()
+		}
+		return suspend(ctx, tx, r, due)
 	})
 }
 
@@ -123,7 +165,7 @@ func suspend(ctx context.Context, tx pgx.Tx, r Run, due time.Time) error {
 	if _, err := tx.Exec(ctx, "DELETE FROM attempts WHERE run = $1 AND number = $2", r.ID, r.Tries); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, "UPDATE runs SET lease = NULL, lease_until = NULL, due_at = $2, tries = tries - 1, unknowns = 0, waits = 0 WHERE id = $1", r.ID, due)
+	_, err := tx.Exec(ctx, "UPDATE runs SET lease = NULL, lease_until = NULL, due_at = $2, tries = tries - 1, attempts = 0, unknowns = 0, waits = 0 WHERE id = $1", r.ID, due)
 	return err
 }
 

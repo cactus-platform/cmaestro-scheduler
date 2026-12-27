@@ -2,6 +2,7 @@
 package run
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -148,7 +149,16 @@ func (r *Runner) one(ctx context.Context, run store.Run) {
 		r.save(ctx, run, func(ctx context.Context) error { return r.advance(ctx, run) })
 		return
 	default:
-		out, err := r.API.Execute(call, callOf(run))
+		request, past, ok := r.request(call, run)
+		if !ok {
+			return // it is tried again when its lease ends
+		}
+		if request == nil {
+			c = r.finish(run, store.Failure, store.Change{ErrorCode: "workflow_too_large", Quiet: true,
+				Error: fmt.Sprintf("the results of the steps have more than %d MiB together", maxHistory>>20)}, nil)
+			break
+		}
+		out, err := r.API.Execute(call, *request)
 		cause := context.Cause(call)
 		switch {
 		case errors.Is(cause, store.ErrLost):
@@ -163,6 +173,23 @@ func (r *Runner) one(ctx context.Context, run store.Run) {
 					return err
 				}
 				return r.advance(ctx, run)
+			})
+			return
+		case err == nil && out.Workflow != nil && out.Workflow.Code && out.Outcome != cactus.Busy && run.Workflow == nil:
+			fresh := run.Plan == nil
+			if fresh {
+				run = r.begin(run, out)
+			}
+			r.save(ctx, run, func(ctx context.Context) error {
+				if fresh {
+					if err := r.Store.Begin(ctx, run); err != nil {
+						return err
+					}
+				}
+				if out.Outcome == cactus.Suspended {
+					return r.suspend(ctx, run, past, out.Steps)
+				}
+				return r.Store.Finish(ctx, run, r.decide(run, out, nil))
 			})
 			return
 		default:
@@ -192,9 +219,53 @@ func (r *Runner) begin(run store.Run, out cactus.Outcome) store.Run {
 	return run
 }
 
+// maxHistory is how large the results of a workflow that is code may be together: it gets
+// all of them every time.
+const maxHistory = 16 << 20
+
+// request is the call of a Run, with what a workflow that is code did so far. It is nil
+// when that is too much.
+func (r *Runner) request(ctx context.Context, run store.Run) (c *cactus.Call, past []store.Step, ok bool) {
+	call := callOf(run)
+	if run.Plan == nil {
+		return &call, nil, true
+	}
+	past, err := r.Store.History(ctx, run)
+	if err != nil {
+		log.Printf("run: %s: reading its steps: %v", run.ID, err)
+		return nil, nil, false
+	}
+	size := 0
+	for _, s := range past {
+		size += len(s.Result)
+		p := cactus.PastStep{Name: s.Name, Kind: s.Kind, Target: cmp.Or(s.Function, s.Event), State: s.State, Result: s.Result}
+		if s.State == store.Failure {
+			p.Error = &cactus.Error{Code: s.ErrorCode, Message: s.Error}
+		}
+		call.Steps = append(call.Steps, p)
+	}
+	if size > maxHistory {
+		return nil, past, true
+	}
+	return &call, past, true
+}
+
+// suspend begins the steps that a workflow asks for, and lets it wait for them.
+func (r *Runner) suspend(ctx context.Context, run store.Run, past []store.Step, asked []cactus.NewStep) error {
+	return r.Store.Advance(ctx, run, store.Finished(past), func(steps []store.Step) (store.Progress, error) {
+		p := workflow.Ask(run, past, steps, asked, r.now())
+		asked = nil // once
+		if p.End != nil {
+			end := r.finish(run, p.End.State, *p.End, nil)
+			p.End = &end
+		}
+		return p, nil
+	})
+}
+
 // advance goes on with the steps of a workflow.
 func (r *Runner) advance(ctx context.Context, run store.Run) error {
-	return r.Store.Advance(ctx, run, func(steps []store.Step) (store.Progress, error) {
+	return r.Store.Advance(ctx, run, 0, func(steps []store.Step) (store.Progress, error) {
 		p, err := workflow.Next(run, steps, r.now())
 		if err == nil && p.End != nil {
 			end := r.finish(run, p.End.State, *p.End, nil)
@@ -249,7 +320,11 @@ func (r *Runner) decide(run store.Run, out cactus.Outcome, err error) store.Chan
 		return store.Change{State: store.Waiting, Unknown: true, DueAt: now.Add(wait(firstWait, lastWait, run.Unknowns)), Attempt: store.Attempt{Outcome: "unknown", Error: err.Error()}}
 	}
 	if run.Workflow != nil { // the workflow says how often to try, and what follows
-		out.Policy = nil
+		if out.Policy != nil && run.Policy.Retries == workflow.AsDeclared {
+			out.Policy = &cactus.Policy{Retries: out.Policy.Retries}
+		} else {
+			out.Policy = nil
+		}
 		if out.Outcome == cactus.Begins {
 			out.Outcome, out.Error = cactus.Never, &cactus.Error{Code: "workflow_as_step", Message: "a workflow cannot be a step of another one"}
 		}

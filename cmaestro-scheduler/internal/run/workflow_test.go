@@ -328,7 +328,7 @@ func TestWorkflowCrash(t *testing.T) {
 		}
 		for _, d := range dead {
 			if d.Plan != nil {
-				err := w.store.Advance(ctx, d, func([]store.Step) (store.Progress, error) {
+				err := w.store.Advance(ctx, d, 0, func([]store.Step) (store.Progress, error) {
 					return store.Progress{}, errors.New("gone")
 				})
 				if err == nil {

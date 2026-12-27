@@ -96,6 +96,28 @@ type Call struct {
 	Since       time.Time       `json:"since"`
 	// Release is set for a step: the one that its workflow began with.
 	Release string `json:"release,omitempty"`
+	// Steps are what became of those that a workflow asked for so far, if it is code.
+	Steps []PastStep `json:"steps,omitempty"`
+}
+
+// PastStep is a step that a workflow asked for before.
+type PastStep struct {
+	Name   string          `json:"name"`
+	Kind   string          `json:"kind"`
+	Target string          `json:"target,omitempty"` // the function or the event
+	State  string          `json:"state"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  *Error          `json:"error,omitempty"`
+}
+
+// NewStep is one that it asks for now.
+type NewStep struct {
+	Name    string          `json:"name"`
+	Kind    string          `json:"kind"`
+	Target  string          `json:"target,omitempty"`
+	Input   json.RawMessage `json:"input,omitempty"`
+	Retries *int            `json:"retries,omitempty"`
+	Timeout float64         `json:"timeout,omitempty"` // in seconds
 }
 
 // How a call went.
@@ -106,6 +128,8 @@ const (
 	Never  = "never"  // it cannot work, whatever the number of attempts
 	// Begins means that nothing ran: it is a workflow, whose steps are up to the scheduler.
 	Begins = "workflow"
+	// Suspended means that a workflow stopped until one of its steps is done.
+	Suspended = "suspended"
 )
 
 // Error is why a call did not succeed.
@@ -127,6 +151,7 @@ type Outcome struct {
 	// Workflow and Release are those of a workflow that begins.
 	Workflow *Workflow `json:"workflow,omitempty"`
 	Release  string    `json:"release,omitempty"`
+	Steps    []NewStep `json:"steps,omitempty"` // of a workflow that is code
 }
 
 // ErrUnknown means that the call may have run, or not.
