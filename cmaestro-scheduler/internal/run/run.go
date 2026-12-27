@@ -1,0 +1,300 @@
+// Package run executes Runs, and decides what follows from the result.
+package run
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"math/rand/v2"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/cactus-platform/cmaestro-scheduler/internal/cactus"
+	"github.com/cactus-platform/cmaestro-scheduler/internal/store"
+)
+
+const (
+	// MaxUnknown is how often a Run is tried again when nobody knows how it went.
+	MaxUnknown = 3
+
+	firstRetry = 10 * time.Second
+	lastRetry  = time.Hour
+	firstWait  = time.Second
+	lastWait   = time.Minute
+)
+
+// Runner claims Runs that are due and has the API execute them.
+type Runner struct {
+	Store *store.Store
+	API   interface {
+		Execute(ctx context.Context, call cactus.Call) (cactus.Outcome, error)
+	}
+	Workers, PerProject int
+	Keep                time.Duration
+	// Lease is how long a Run stays with a scheduler that does not answer any more.
+	// It is renewed all the time. One minute when zero.
+	Lease time.Duration
+	// Idle is how long to wait when nothing is due. One second when zero.
+	Idle time.Duration
+}
+
+// Run works until ctx ends. Then it lets the calls that run go on for grace, and
+// leaves the others to be tried again.
+func (r *Runner) Run(ctx context.Context, grace time.Duration) {
+	if r.Lease == 0 {
+		r.Lease = time.Minute
+	}
+	if r.Idle == 0 {
+		r.Idle = time.Second
+	}
+	calls, stop := context.WithCancel(context.WithoutCancel(ctx))
+	defer stop()
+	go r.clean(ctx)
+
+	var wg sync.WaitGroup
+	free := make(chan struct{}, r.Workers)
+	for ctx.Err() == nil {
+		if err := r.Store.Expire(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("run: taking back lost runs: %v", err)
+		}
+		n := 0
+		if room := cap(free) - len(free); room > 0 {
+			claimed, err := r.Store.Claim(ctx, room, r.PerProject, r.Lease)
+			if err != nil && ctx.Err() == nil {
+				log.Printf("run: claiming: %v", err)
+			}
+			n = len(claimed)
+			for _, c := range claimed {
+				free <- struct{}{}
+				wg.Go(func() {
+					defer func() { <-free }()
+					r.one(calls, c)
+				})
+			}
+		}
+		if n == 0 {
+			select {
+			case <-ctx.Done():
+			case <-time.After(r.Idle):
+			}
+		}
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(grace):
+		stop()
+		<-done
+	}
+}
+
+func (r *Runner) clean(ctx context.Context) {
+	for {
+		if err := r.Store.Clean(ctx, r.Keep); err != nil && ctx.Err() == nil {
+			log.Printf("run: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Hour):
+		}
+	}
+}
+
+var errCanceled = errors.New("run: canceled")
+
+// one executes a Run once.
+func (r *Runner) one(ctx context.Context, run store.Run) {
+	call, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	go func() {
+		for {
+			select {
+			case <-call.Done():
+				return
+			case <-time.After(r.Lease / 4):
+			}
+			canceling, err := r.Store.Renew(call, run, r.Lease)
+			if errors.Is(err, store.ErrLost) {
+				stop(store.ErrLost)
+			} else if canceling {
+				stop(errCanceled)
+			}
+		}
+	}()
+
+	var c store.Change
+	if run.Unknowns > MaxUnknown {
+		c = r.finish(run, store.Failure, store.Change{ErrorCode: "result_unknown", Error: fmt.Sprintf("the result was lost %d times", run.Unknowns)}, nil)
+		c.Attempt = store.Attempt{Outcome: cactus.Never, ErrorCode: c.ErrorCode, Error: c.Error}
+	} else {
+		out, err := r.API.Execute(call, callOf(run))
+		cause := context.Cause(call)
+		switch {
+		case errors.Is(cause, store.ErrLost):
+			log.Printf("run: %s was taken over by another scheduler", run.ID)
+			return
+		case err != nil && errors.Is(cause, errCanceled):
+			c = store.Change{State: store.Canceled, Attempt: store.Attempt{Outcome: "canceled"}}
+		default:
+			c = r.decide(run, out, err)
+		}
+	}
+
+	// The result must be kept even while this scheduler stops.
+	for wait := 100 * time.Millisecond; ; wait *= 2 {
+		save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		err := r.Store.Finish(save, run, c)
+		cancel()
+		if err == nil {
+			return
+		}
+		log.Printf("run: %s: keeping its result: %v", run.ID, err)
+		if errors.Is(err, store.ErrLost) || wait > 10*time.Second || ctx.Err() != nil {
+			return // it is tried again when its lease ends
+		}
+		time.Sleep(wait)
+	}
+}
+
+func callOf(r store.Run) cactus.Call {
+	return cactus.Call{
+		Run: r.ID, Project: r.Project, Environment: r.Environment, Kind: r.Kind, Function: r.Function, Queue: r.Queue, Trigger: r.Trigger, Creator: r.Creator,
+		Input: r.Input, Attempt: r.Tries, ScheduledAt: r.ScheduledAt, Root: r.Root, Depth: r.Depth, Since: r.Since,
+	}
+}
+
+// decide says what follows from an answer.
+func (r *Runner) decide(run store.Run, out cactus.Outcome, err error) store.Change {
+	now := r.now()
+	if err != nil {
+		if run.Unknowns >= MaxUnknown {
+			c := r.finish(run, store.Failure, store.Change{ErrorCode: "result_unknown", Error: fmt.Sprintf("the result was lost %d times", run.Unknowns+1), Unknown: true}, nil)
+			c.Attempt = store.Attempt{Outcome: "unknown", Error: err.Error()}
+			return c
+		}
+		return store.Change{State: store.Waiting, Unknown: true, DueAt: now.Add(wait(firstWait, lastWait, run.Unknowns)), Attempt: store.Attempt{Outcome: "unknown", Error: err.Error()}}
+	}
+	c := store.Change{Attempt: store.Attempt{Outcome: out.Outcome, Status: out.Status, Invocation: out.Invocation}, Policy: out.Policy, Function: out.Function}
+	if out.Error != nil {
+		c.ErrorCode, c.Error = out.Error.Code, out.Error.Message
+		c.Attempt.ErrorCode, c.Attempt.Error = c.ErrorCode, c.Error
+	}
+	policy := run.Policy
+	if out.Policy != nil {
+		policy = *out.Policy
+	}
+	switch out.Outcome {
+	case cactus.Done:
+		c.Used, c.Result = true, out.Result
+		return r.finish(run, store.Succeeded, c, out.Limits)
+	case cactus.Busy:
+		c.Waited, c.State, c.DueAt = true, store.Waiting, now.Add(wait(firstWait, lastWait, run.Waits))
+		return c
+	case cactus.Failed:
+		c.Used = true
+		if run.Attempts < policy.Retries {
+			c.State, c.DueAt = store.Waiting, now.Add(wait(firstRetry, lastRetry, run.Attempts))
+			return c
+		}
+	}
+	return r.finish(run, store.Failure, c, out.Limits)
+}
+
+func (r *Runner) now() time.Time {
+	if r.Store != nil && r.Store.Now != nil {
+		return r.Store.Now()
+	}
+	return time.Now()
+}
+
+// wait doubles with every try. A bit of chance keeps many Runs that failed together
+// from coming back together.
+func wait(first, last time.Duration, tries int) time.Duration {
+	d := min(last, first<<min(tries, 20))
+	return d*9/10 + rand.N(d/5+1)
+}
+
+// finish ends a Run and begins those that its destinations ask for.
+func (r *Runner) finish(run store.Run, state string, c store.Change, limits *cactus.Limits) store.Change {
+	c.State = state
+	policy := run.Policy
+	if c.Policy != nil {
+		policy = *c.Policy
+	}
+	function := run.Function
+	if c.Function != "" {
+		function = c.Function
+	}
+	to, input := policy.OnSuccess, onSuccess(c.Result)
+	if state == store.Failure {
+		to, input = policy.OnError, onError(run, function, c)
+	}
+	if limits != nil {
+		c.Total = limits.Total
+	}
+	now := r.now()
+	for i, d := range to {
+		next := store.Run{
+			// The same id whenever this is decided again.
+			ID: uuid.NewSHA1(run.ID, fmt.Appendf(nil, "%s %d", state, i)), Project: run.Project, Environment: run.Environment,
+			Kind: store.KindFunction, Function: d.Function, Queue: d.Queue, Input: input,
+			Creator: fmt.Sprintf("%s/%s/%s", run.Project, run.Environment, function),
+			Parent:  &run.ID, Root: run.Root, Depth: run.Depth + 1, Since: run.Since,
+		}
+		if d.Queue != "" {
+			next.Kind = store.KindQueue
+		}
+		if limits != nil {
+			// It fails without calling anything else, or this would never end.
+			switch {
+			case limits.Depth > 0 && next.Depth > limits.Depth:
+				next.State, next.ErrorCode, next.Error = store.Failure, "runs_max_depth", fmt.Sprintf("more than %d runs led to one another (runs.max_depth)", limits.Depth)
+			case limits.Timeout > 0 && now.Sub(run.Since) > limits.Timeout:
+				next.State, next.ErrorCode, next.Error = store.Failure, "runs_timeout", fmt.Sprintf("the runs that led to this one took more than %s (runs.timeout)", limits.Timeout)
+			}
+			if next.State == store.Failure {
+				next.FinishedAt = &now
+			}
+		}
+		c.Next = append(c.Next, next)
+	}
+	return c
+}
+
+// onSuccess makes the input of a function from a result: its fields, or else the
+// value as "result".
+func onSuccess(result json.RawMessage) json.RawMessage {
+	var fields map[string]json.RawMessage
+	if len(result) == 0 || json.Unmarshal(result, &fields) == nil {
+		if fields == nil {
+			return json.RawMessage("{}")
+		}
+		return result
+	}
+	return object(map[string]any{"result": result})
+}
+
+func onError(run store.Run, function string, c store.Change) json.RawMessage {
+	input := run.Input
+	if len(input) == 0 {
+		input = json.RawMessage("{}")
+	}
+	return object(map[string]any{
+		"function": function, "run": run.ID, "input": input,
+		"error": cactus.Error{Code: c.ErrorCode, Message: c.Error},
+	})
+}
+
+func object(v map[string]any) json.RawMessage {
+	b, err := json.Marshal(v)
+	if err != nil { // made of valid JSON
+		panic(err)
+	}
+	return b
+}
